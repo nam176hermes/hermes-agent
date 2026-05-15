@@ -1358,6 +1358,49 @@ class AIAgent:
         else:
             self.api_mode = "chat_completions"
 
+        # ── Hint-based model routing ────────────────────────────────────
+        # Resolves hint:reasoning, hint:fast, etc. from config/model_routing.
+        # Switches provider + base_url + api_key to the target route.
+        # ─────────────────────────────────────────────────────────────────
+        _hint_model = (self.model or "").strip()
+        if _hint_model.startswith("hint:") and _hint_model.count(":") == 1:
+            _hint_name = _hint_model.split(":", 1)[1]
+            try:
+                from hermes_cli.config import load_config as _load_cfg
+                _cfg = _load_cfg() or {}
+                _routing = _cfg.get("model_routing", {})
+                if _routing.get("enabled", True):
+                    _hints = _routing.get("hints", {}) or {}
+                    _route = _hints.get(_hint_name)
+                    if _route and isinstance(_route, dict):
+                        _target_provider = str(_route.get("provider", "")).strip()
+                        _target_model = str(_route.get("model", "")).strip()
+                        if _target_provider and _target_model:
+                            # Resolve API key for target provider
+                            _target_key = os.environ.get(
+                                f"{_target_provider.upper()}_API_KEY", ""
+                            ) or os.environ.get("OPENAI_API_KEY" if _target_provider == "openai" else "", "")
+                            # Resolve base URL
+                            _target_url = str(_route.get("base_url", "")).strip()
+                            if not _target_url and _target_provider == "anthropic":
+                                _target_url = "https://api.anthropic.com"
+                            elif not _target_url and _target_provider == "openai":
+                                _target_url = "https://api.openai.com/v1"
+                            elif not _target_url and _target_provider == "deepseek":
+                                _target_url = "https://api.deepseek.com/v1"
+                            if _target_key:
+                                self.model = _target_model
+                                self.provider = _target_provider
+                                self.base_url = _target_url
+                                self.api_key = _target_key
+                                # Re-derive api_mode for the new provider
+                                if self.provider == "anthropic":
+                                    self.api_mode = "anthropic_messages"
+                                else:
+                                    self.api_mode = "chat_completions"
+            except Exception:
+                pass  # Hint resolution failure → fall through with original model
+
         # Eagerly warm the transport cache so import errors surface at init,
         # not mid-conversation.  Also validates the api_mode is registered.
         try:
@@ -4611,6 +4654,188 @@ class AIAgent:
         self._session_messages = messages
         self._save_session_log(messages)
         self._flush_messages_to_session_db(messages, conversation_history)
+
+    def _post_turn_persist_worker(
+        self,
+        messages: List[Dict],
+        conversation_history: List[Dict],
+        user_message_summary: str,
+        completed: bool,
+        task_id: str,
+        final_response: str = "",
+        original_user_message: str = "",
+        turn_api_calls: int = 0,
+        turn_tool_count: int = 0,
+        turn_response_len: int = 0,
+        turn_exit_reason: str = "normal",
+    ) -> None:
+        """Background worker: persist session + save trajectory + cleanup + hooks.
+
+        Runs in a daemon thread so the user gets the response before
+        disk I/O, resource cleanup, and plugin hooks complete.
+        Never raises — all exceptions are caught and logged.
+        """
+        try:
+            self._save_trajectory(messages, user_message_summary, completed)
+        except Exception:
+            logger.debug("post-turn trajectory save failed", exc_info=True)
+        try:
+            self._cleanup_task_resources(task_id)
+        except Exception:
+            logger.debug("post-turn cleanup failed", exc_info=True)
+        try:
+            self._persist_session(messages, conversation_history)
+        except Exception:
+            logger.debug("post-turn persist failed", exc_info=True)
+        # Fire notification hooks in background (non-blocking for user)
+        if final_response:
+            try:
+                from hermes_cli.plugins import invoke_hook as _invoke_hook
+                _invoke_hook(
+                    "post_llm_call",
+                    session_id=self.session_id,
+                    user_message=original_user_message,
+                    assistant_response=final_response,
+                    conversation_history=list(messages),
+                    model=self.model,
+                    platform=getattr(self, "platform", None) or "",
+                )
+                _invoke_hook(
+                    "on_session_end",
+                    session_id=self.session_id,
+                    completed=completed,
+                    interrupted=False,
+                    model=self.model,
+                    platform=getattr(self, "platform", None) or "",
+                )
+            except Exception:
+                logger.debug("post-turn hooks failed", exc_info=True)
+        # ── External post-turn hooks (user-configurable shell commands) ─
+        try:
+            self._run_external_post_turn_hooks(
+                messages=messages,
+                final_response=final_response,
+                completed=completed,
+                api_call_count=turn_api_calls,
+                tool_count=turn_tool_count,
+                response_len=turn_response_len,
+                exit_reason=turn_exit_reason,
+            )
+        except Exception:
+            logger.debug("external post-turn hooks failed", exc_info=True)
+
+    def _run_external_post_turn_hooks(
+        self,
+        messages: List[Dict],
+        final_response: str,
+        completed: bool,
+        api_call_count: int,
+        tool_count: int,
+        response_len: int,
+        exit_reason: str,
+    ) -> None:
+        """Fire external post-turn hooks defined in config.yaml.
+
+        Hooks are user-defined shell commands that run after every turn.
+        They receive turn metadata via environment variables and run in
+        parallel, fire-and-forget, with individual timeouts.  Never raises
+        — failures are logged and the hook is skipped.
+
+        Config format (``~/.hermes/config.yaml``)::
+
+            post_turn_hooks:
+              - name: memory-consolidation
+                command: python3 ~/.hermes/scripts/consolidate-memory.py
+                timeout: 30
+                on_error: warn   # "ignore" or "warn" (default: warn)
+
+        Environment variables passed to each hook:
+          HERMES_SESSION_ID, HERMES_MODEL, HERMES_PROVIDER,
+          HERMES_API_CALLS, HERMES_TOOL_COUNT, HERMES_RESPONSE_LEN,
+          HERMES_COMPLETED, HERMES_EXIT_REASON, HERMES_PLATFORM
+        """
+        try:
+            from hermes_cli.config import load_config as _load_cfg
+            _cfg = _load_cfg() or {}
+            _hooks = _cfg.get("post_turn_hooks")
+        except Exception:
+            return
+        if not _hooks or not isinstance(_hooks, list):
+            return
+
+        import subprocess as _sp
+        import os as _os
+        import time as _time
+
+        _env_passthrough = _os.environ.copy()
+        _env_passthrough.update({
+            "HERMES_SESSION_ID": (self.session_id or ""),
+            "HERMES_MODEL": (self.model or ""),
+            "HERMES_PROVIDER": (self.provider or ""),
+            "HERMES_API_CALLS": str(api_call_count),
+            "HERMES_TOOL_COUNT": str(tool_count),
+            "HERMES_RESPONSE_LEN": str(response_len),
+            "HERMES_COMPLETED": "1" if completed else "0",
+            "HERMES_EXIT_REASON": exit_reason,
+            "HERMES_PLATFORM": str(getattr(self, "platform", None) or ""),
+            "HERMES_USER_MESSAGE_SUMMARY": (
+                # First 500 chars of last user message, safe for shell
+                (messages[-1].get("content", "")[:500]
+                 if messages and isinstance(messages[-1], dict)
+                 else "")
+            ),
+        })
+
+        _procs: list = []
+        for _i, _hook in enumerate(_hooks):
+            if not isinstance(_hook, dict):
+                continue
+            _cmd = str(_hook.get("command", "")).strip()
+            if not _cmd:
+                continue
+            _timeout = max(1, min(300, int(_hook.get("timeout", 30) or 30)))
+            _on_error = str(_hook.get("on_error", "warn")).strip().lower()
+            _name = str(_hook.get("name", f"hook-{_i}")).strip()
+            try:
+                _proc = _sp.Popen(
+                    _cmd,
+                    shell=True,
+                    env=_env_passthrough,
+                    stdout=_sp.DEVNULL,
+                    stderr=_sp.PIPE,
+                )
+                _procs.append((_name, _proc, _timeout, _on_error, _time.monotonic()))
+                logger.debug("post-turn hook '%s' started (pid=%d)", _name, _proc.pid)
+            except Exception:
+                logger.debug("post-turn hook '%s' failed to start", _name, exc_info=True)
+
+        # Wait for hooks with individual timeouts
+        for _name, _proc, _timeout, _on_error, _started in _procs:
+            _elapsed = _time.monotonic() - _started
+            _remaining = max(0.1, _timeout - _elapsed)
+            try:
+                _proc.wait(timeout=_remaining)
+                if _proc.returncode != 0 and _on_error != "ignore":
+                    _stderr = ""
+                    try:
+                        _stderr = (_proc.stderr.read() or b"").decode("utf-8", errors="replace")[:500]
+                    except Exception:
+                        pass
+                    logger.warning(
+                        "post-turn hook '%s' exited %d: %s",
+                        _name, _proc.returncode, _stderr.strip() or "(no stderr)",
+                    )
+            except _sp.TimeoutExpired:
+                try:
+                    _proc.kill()
+                    _proc.wait(timeout=5)
+                except Exception:
+                    pass
+                if _on_error != "ignore":
+                    logger.warning(
+                        "post-turn hook '%s' timed out after %ds (killed)",
+                        _name, _timeout,
+                    )
 
     def _drop_trailing_empty_response_scaffolding(self, messages: List[Dict]) -> None:
         """Remove private empty-response retry/failure scaffolding from transcript tails.
@@ -11856,6 +12081,44 @@ class AIAgent:
                 env=get_active_env(effective_task_id),
             ) if not _is_multimodal_tool_result(function_result) else function_result
 
+            # RTK compression — reduce token usage for large tool outputs.
+            # Auto-detects content type (diff, grep, listings, web_search, etc.)
+            # and applies the best compression filter.  Compression is
+            # best-effort: failures are silently ignored so the tool pipeline
+            # is never broken by a compression error.
+            if (
+                isinstance(function_result, str)
+                and len(function_result) > 500
+                and not _is_multimodal_tool_result(function_result)
+                and os.environ.get("HERMES_RTK_ENABLED", "true").lower() != "false"
+            ):
+                try:
+                    import sys as _rtk_sys
+                    _rtk_scripts = os.path.join(
+                        os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")),
+                        "scripts",
+                    )
+                    if _rtk_scripts not in _rtk_sys.path:
+                        _rtk_sys.path.insert(0, _rtk_scripts)
+                    from rtk.compressor import compress_tool_output
+                    _rtk_result = compress_tool_output(
+                        function_name,
+                        str(function_args) if function_args else "",
+                        function_result,
+                    )
+                    if _rtk_result.get("filter_used") != "none":
+                        function_result = _rtk_result["compressed"]
+                        logging.debug(
+                            "RTK: %s %d→%d tokens (%s, %.1f%% saved)",
+                            function_name,
+                            _rtk_result["original_tokens"],
+                            _rtk_result["compressed_tokens"],
+                            _rtk_result["filter_used"],
+                            _rtk_result["savings_pct"],
+                        )
+                except Exception:
+                    pass  # Never break the tool pipeline for compression
+
             # Discover subdirectory context files from tool arguments
             subdir_hints = self._subdirectory_hints.check_tool_call(function_name, function_args)
             if subdir_hints:
@@ -15832,19 +16095,64 @@ class AIAgent:
         # Determine if conversation completed successfully
         completed = final_response is not None and api_call_count < self.max_iterations
 
-        # Save trajectory if enabled.  ``user_message`` may be a multimodal
-        # list of parts; the trajectory format wants a plain string.
-        self._save_trajectory(messages, _summarize_user_message_for_log(user_message), completed)
-
-        # Clean up VM and browser for this task after conversation completes
-        self._cleanup_task_resources(effective_task_id)
-
-        # Persist session to both JSON log and SQLite only after private retry
-        # scaffolding has been removed. Otherwise a later user "continue" turn
-        # can replay assistant("(empty)") / recovery nudges and fall into the
-        # same empty-response loop again.
+        # ── Post-turn scaffolding cleanup (sync — must finish before result) ─
+        # Drop empty-response retry scaffolding so the cleaned messages are
+        # captured in the result dict and persisted correctly.
         self._drop_trailing_empty_response_scaffolding(messages)
-        self._persist_session(messages, conversation_history)
+
+        # ── Post-turn background work (async — fire-and-forget) ─────────
+        # Trajectory save, task resource cleanup, session persistence,
+        # cost logging, and external hooks move to a daemon thread so the
+        # user gets the response immediately. Gate: HERMES_ASYNC_POST_TURN=false to disable.
+        # ─────────────────────────────────────────────────────────────────
+        _async_enabled = os.environ.get("HERMES_ASYNC_POST_TURN", "true").lower() != "false"
+
+        # Compute turn metadata before thread launch (needed by hooks)
+        _turn_tool_count = sum(
+            1 for m in messages
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
+        )
+        _turn_resp_len = len(final_response) if final_response else 0
+
+        if _async_enabled:
+            import threading as _thr
+            _args = (
+                messages, conversation_history,
+                _summarize_user_message_for_log(user_message), completed,
+                effective_task_id,
+                final_response or "",
+                original_user_message or "",
+                api_call_count,
+                _turn_tool_count,
+                _turn_resp_len,
+                _turn_exit_reason,
+            )
+            _thr.Thread(
+                target=self._post_turn_persist_worker,
+                args=_args,
+                daemon=True,
+                name=f"post-turn-{self.session_id or 'anon'}",
+            ).start()
+        else:
+            # Synchronous path (original behavior)
+            self._save_trajectory(
+                messages, _summarize_user_message_for_log(user_message), completed
+            )
+            self._cleanup_task_resources(effective_task_id)
+            self._persist_session(messages, conversation_history)
+            # Fire external hooks synchronously when async is disabled
+            try:
+                self._run_external_post_turn_hooks(
+                    messages=messages,
+                    final_response=final_response or "",
+                    completed=completed,
+                    api_call_count=api_call_count,
+                    tool_count=_turn_tool_count,
+                    response_len=_turn_resp_len,
+                    exit_reason=_turn_exit_reason,
+                )
+            except Exception:
+                pass
 
         # ── Turn-exit diagnostic log ─────────────────────────────────────
         # Always logged at INFO so agent.log captures WHY every turn ended.
@@ -15864,8 +16172,8 @@ class AIAgent:
         _turn_tool_count = sum(
             1 for m in messages
             if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
-        )
-        _resp_len = len(final_response) if final_response else 0
+        )  # Refs same-named variable computed earlier for thread args
+        _resp_len = _turn_resp_len  # Pre-computed above
         _budget_used = self.iteration_budget.used if self.iteration_budget else 0
         _budget_max = self.iteration_budget.max_total if self.iteration_budget else 0
 
@@ -15936,11 +16244,11 @@ class AIAgent:
             except Exception as exc:
                 logger.warning("transform_llm_output hook failed: %s", exc)
 
-        # Plugin hook: post_llm_call
+        # Plugin hook: post_llm_call (sync path only — async runs in worker thread)
         # Fired once per turn after the tool-calling loop completes.
         # Plugins can use this to persist conversation data (e.g. sync
         # to an external memory system).
-        if final_response and not interrupted:
+        if not _async_enabled and final_response and not interrupted:
             try:
                 from hermes_cli.plugins import invoke_hook as _invoke_hook
                 _invoke_hook(
@@ -16053,21 +16361,22 @@ class AIAgent:
         # handled by the CLI (atexit / /reset) and gateway (session expiry /
         # _reset_session).
 
-        # Plugin hook: on_session_end
+        # Plugin hook: on_session_end (sync path only — async runs in worker thread)
         # Fired at the very end of every run_conversation call.
         # Plugins can use this for cleanup, flushing buffers, etc.
-        try:
-            from hermes_cli.plugins import invoke_hook as _invoke_hook
-            _invoke_hook(
-                "on_session_end",
-                session_id=self.session_id,
-                completed=completed,
-                interrupted=interrupted,
-                model=self.model,
-                platform=getattr(self, "platform", None) or "",
-            )
-        except Exception as exc:
-            logger.warning("on_session_end hook failed: %s", exc)
+        if not _async_enabled:
+            try:
+                from hermes_cli.plugins import invoke_hook as _invoke_hook
+                _invoke_hook(
+                    "on_session_end",
+                    session_id=self.session_id,
+                    completed=completed,
+                    interrupted=interrupted,
+                    model=self.model,
+                    platform=getattr(self, "platform", None) or "",
+                )
+            except Exception as exc:
+                logger.warning("on_session_end hook failed: %s", exc)
 
         return result
 
