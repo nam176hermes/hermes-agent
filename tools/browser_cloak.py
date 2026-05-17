@@ -425,60 +425,130 @@ def browser_stealth_evaluate(
 
 
 def _take_snapshot(page, full: bool = False) -> Dict[str, Any]:
-    """Extract accessibility snapshot from the page."""
+    """Extract a text snapshot from the page using DOM walk + accessibility fallback."""
     try:
-        # Use Playwright's accessibility snapshot
-        snapshot = page.accessibility.snapshot()
-        if not snapshot:
-            return {"snapshot": "(empty page)", "element_count": 0}
+        # Try accessibility tree first
+        if hasattr(page, 'accessibility') and page.accessibility:
+            snapshot = page.accessibility.snapshot()
+            if snapshot:
+                return _format_accessibility_snapshot(snapshot, full)
 
-        # Format as text with ref IDs
-        lines = []
-        ref_count = [0]
-
-        def _walk(node, depth=0):
-            ref_count[0] += 1
-            ref_id = f"@e{ref_count[0]}"
-            role = node.get("role", "unknown")
-            name = node.get("name", "")
-            value = node.get("value", "")
-
-            indent = "  " * depth
-            line = f"{indent}[{ref_id}] {role}"
-            if name:
-                line += f' "{name}"'
-            if value:
-                line += f" = {value}"
-            lines.append(line)
-
-            # Add data-hermes-ref attribute for click targeting
-            try:
-                # Find the element and tag it
-                page.evaluate(f"""
-                    (() => {{
-                        const el = document.querySelector('[aria-label="{name}"]') ||
-                                   document.querySelector('{role}');
-                        if (el) el.setAttribute('data-hermes-ref', '{ref_id}');
-                    }})()
-                """)
-            except Exception:
-                pass
-
-            for child in node.get("children", []):
-                _walk(child, depth + 1)
-                if not full and ref_count[0] > 200:
-                    break
-
-        _walk(snapshot)
-        text = "\n".join(lines)
-
-        if len(text) > _SNAPSHOT_MAX_CHARS:
-            text = text[:_SNAPSHOT_MAX_CHARS] + "\n... (truncated)"
-
-        return {"snapshot": text, "element_count": ref_count[0]}
+        # Fallback: DOM-based snapshot via evaluate
+        return _dom_snapshot(page, full)
     except Exception as e:
-        logger.warning("Accessibility snapshot failed: %s", e)
-        return {"snapshot": f"(snapshot error: {e})", "element_count": 0}
+        logger.debug("Snapshot failed, trying DOM fallback: %s", e)
+        try:
+            return _dom_snapshot(page, full)
+        except Exception as e2:
+            return {"snapshot": f"(snapshot error: {e2})", "element_count": 0}
+
+
+def _dom_snapshot(page, full: bool = False) -> Dict[str, Any]:
+    """Walk the live DOM to produce a text snapshot with @eN refs."""
+    result = page.evaluate("""(full_mode) => {
+            const lines = [];
+            let refCount = 0;
+            const maxElements = full_mode ? 500 : 100;
+            
+            function walk(node, depth) {
+                if (refCount >= maxElements) return;
+                if (node.nodeType === 3) { // Text node
+                    const text = node.textContent.trim();
+                    if (text && depth < 15) {
+                        refCount++;
+                        lines.push('  '.repeat(depth) + '[@e' + refCount + '] text "' + text.slice(0, 100) + '"');
+                    }
+                    return;
+                }
+                if (node.nodeType !== 1) return; // Not element
+                
+                const tag = node.tagName?.toLowerCase() || 'element';
+                if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'meta' || tag === 'link') return;
+                
+                // Set data-hermes-ref for click targeting
+                node.setAttribute('data-hermes-ref', 'e' + (refCount + 1));
+                
+                // Build label
+                let label = tag;
+                const attrs = [];
+                if (node.id) attrs.push('#' + node.id);
+                const ariaLabel = node.getAttribute('aria-label');
+                if (ariaLabel) attrs.push('"' + ariaLabel.slice(0, 50) + '"');
+                const placeholder = node.getAttribute('placeholder');
+                if (placeholder) attrs.push('placeholder="' + placeholder.slice(0, 50) + '"');
+                const role = node.getAttribute('role');
+                if (role) attrs.push('[role=' + role + ']');
+                const type = node.getAttribute('type');
+                if (type) attrs.push('[type=' + type + ']');
+                const name = node.getAttribute('name');
+                if (name) attrs.push('[name=' + name + ']');
+                
+                if (attrs.length) label += ' ' + attrs.join(' ');
+                
+                // Get text content
+                const directText = [];
+                for (const child of node.childNodes) {
+                    if (child.nodeType === 3) {
+                        const t = child.textContent.trim();
+                        if (t) directText.push(t.slice(0, 80));
+                    }
+                }
+                if (directText.length) label += ' ' + directText.join(' ');
+                
+                refCount++;
+                lines.push('  '.repeat(depth) + '[@e' + refCount + '] ' + label);
+                
+                for (const child of node.children || []) {
+                    walk(child, depth + 1);
+                }
+            }
+            
+            walk(document.body || document.documentElement, 0);
+            return { snapshot: lines.join('\\n'), count: refCount };
+        }
+    """, full)
+
+    text = result.get("snapshot", "")
+    count = result.get("count", 0)
+
+    if len(text) > _SNAPSHOT_MAX_CHARS:
+        text = text[:_SNAPSHOT_MAX_CHARS] + "\n... (truncated)"
+
+    return {"snapshot": text, "element_count": count}
+
+
+def _format_accessibility_snapshot(snapshot, full: bool = False) -> Dict[str, Any]:
+    """Format an accessibility tree into text with @eN refs."""
+    lines = []
+    ref_count = [0]
+
+    def _walk(node, depth=0):
+        ref_count[0] += 1
+        ref_id = f"@e{ref_count[0]}"
+        role = node.get("role", "unknown")
+        name = node.get("name", "")
+        value = node.get("value", "")
+
+        indent = "  " * depth
+        line = f"{indent}[{ref_id}] {role}"
+        if name:
+            line += f' "{name}"'
+        if value:
+            line += f" = {value}"
+        lines.append(line)
+
+        for child in node.get("children", []):
+            _walk(child, depth + 1)
+            if not full and ref_count[0] > 200:
+                break
+
+    _walk(snapshot)
+    text = "\n".join(lines)
+
+    if len(text) > _SNAPSHOT_MAX_CHARS:
+        text = text[:_SNAPSHOT_MAX_CHARS] + "\n... (truncated)"
+
+    return {"snapshot": text, "element_count": ref_count[0]}
 
 
 # ---------------------------------------------------------------------------
