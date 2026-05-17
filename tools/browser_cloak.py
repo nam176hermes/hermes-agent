@@ -42,6 +42,35 @@ logger = logging.getLogger(__name__)
 
 _SNAPSHOT_MAX_CHARS = 80_000
 
+# Block detection patterns — common anti-bot page signatures
+_BLOCK_PATTERNS: Dict[str, str] = {
+    "cloudflare": "checking your browser|just a moment|cf-browser-verification|cf-challenge",
+    "recaptcha": "recaptcha|g-recaptcha|i'm not a robot",
+    "datadome": "datadome|ddos-guard|ddos protection",
+    "perimeterx": "perimeterx|px-captcha|human challenge",
+    "generic": "access denied|blocked|your request has been blocked|403 forbidden|please enable javascript",
+    "shield": "shieldsquare|incapsula|imperva|distil",
+}
+
+
+def is_cloakbrowser_available() -> bool:
+    """True when CloakBrowser is installed and usable (binary downloaded)."""
+    return _check_installed()
+
+
+def detect_anti_bot_block(page_content: str, page_title: str = "") -> Optional[str]:
+    """Check if page content matches known anti-bot block patterns.
+
+    Returns the blocker name (e.g., 'cloudflare', 'datadome') or None.
+    """
+    import re
+
+    combined = (page_title + " " + page_content).lower()
+    for name, pattern in _BLOCK_PATTERNS.items():
+        if re.search(pattern, combined, re.IGNORECASE):
+            return name
+    return None
+
 
 def is_cloakbrowser_mode() -> bool:
     """True when CloakBrowser is enabled via env var."""
@@ -420,6 +449,79 @@ def browser_stealth_evaluate(
 
 
 # ---------------------------------------------------------------------------
+# Auto block detection & retry
+# ---------------------------------------------------------------------------
+
+
+def browser_stealth_retry_if_blocked(
+    previous_navigate_result: str,
+    original_url: str = "",
+    task_id: Optional[str] = None,
+) -> str:
+    """Detect anti-bot blocks and auto-retry with stealth browser.
+
+    Call this when browser_navigate returns a page that looks blocked
+    (Cloudflare, DataDome, reCAPTCHA, etc.). If a block is detected and
+    CloakBrowser is installed, retries the URL with stealth Chromium.
+    """
+    if not is_cloakbrowser_available():
+        return tool_error(
+            "CloakBrowser binary not installed. Run: pip install cloakbrowser && python -m cloakbrowser install",
+            success=False,
+        )
+
+    # Parse the previous result
+    try:
+        prev = json.loads(previous_navigate_result)
+    except json.JSONDecodeError:
+        prev = {}
+
+    prev_snapshot = prev.get("snapshot", "")
+    prev_title = prev.get("title", "")
+    prev_url = prev.get("url", "")
+
+    # Detect block
+    blocked_by = detect_anti_bot_block(prev_snapshot, prev_title)
+    if not blocked_by:
+        # Only flag as block if result is truly empty/minimal AND not a clean success
+        was_success = prev.get("success") is True
+        has_error = bool(prev.get("error"))
+        content_len = len(prev_snapshot) + len(prev_title)
+        if content_len < 40 and not (was_success and not has_error):
+            blocked_by = "generic"
+        else:
+            return json.dumps({
+                "success": True,
+                "block_detected": False,
+                "message": "No anti-bot block detected in previous result. Original result was fine.",
+                "original_url": prev_url,
+            })
+
+    # Block detected — retry target URL
+    target_url = original_url or prev_url
+    if not target_url:
+        return tool_error("No URL to retry. Provide original_url parameter.", success=False)
+
+    # Temporarily enable stealth mode if not already
+    was_enabled = is_cloakbrowser_mode()
+    if not was_enabled:
+        os.environ["CLOAKBROWSER_ENABLED"] = "true"
+
+    try:
+        result = json.loads(browser_stealth_navigate(target_url, task_id=task_id))
+        result["block_detected"] = True
+        result["blocked_by"] = blocked_by
+        result["auto_retry"] = True
+        result["original_result_was_blocked"] = True
+        return json.dumps(result)
+    except Exception as e:
+        return tool_error(f"Stealth retry failed: {e}", success=False)
+    finally:
+        if not was_enabled:
+            os.environ.pop("CLOAKBROWSER_ENABLED", None)
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -689,7 +791,29 @@ def _register():
         description="Close the CloakBrowser stealth session.",
     )
 
-    logger.info("CloakBrowser stealth tools registered (9 tools)")
+    registry.register(
+        toolset="browser",
+        name="browser_stealth_retry_if_blocked",
+        schema={
+            "type": "object",
+            "properties": {
+                "previous_navigate_result": {
+                    "type": "string",
+                    "description": "The JSON output from a previous browser_navigate call that appeared blocked",
+                },
+                "original_url": {
+                    "type": "string",
+                    "description": "The original URL to retry (defaults to URL from previous result)",
+                },
+                "task_id": {"type": "string", "description": "Optional task identifier"},
+            },
+            "required": ["previous_navigate_result"],
+        },
+        handler=lambda **kw: browser_stealth_retry_if_blocked(**{k: v for k, v in kw.items() if v is not None}),
+        description="AUTO-RETRY: detects anti-bot blocks in a previous browser_navigate result (Cloudflare, DataDome, reCAPTCHA) and automatically retries with stealth CloakBrowser. Use this when browser_navigate returns a block page — pass the entire JSON result as previous_navigate_result.",
+    )
+
+    logger.info("CloakBrowser stealth tools registered (10 tools)")
 
 
 # Auto-register on import
