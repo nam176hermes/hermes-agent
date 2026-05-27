@@ -1067,6 +1067,14 @@ class MCPServerTask:
         """Check if this server uses HTTP transport."""
         return "url" in self._config
 
+    def _is_memory(self) -> bool:
+        """Check if this server uses in-memory transport."""
+        return self._config.get("transport") == "memory"
+
+    def _is_sse(self) -> bool:
+        """Check if this server uses SSE transport."""
+        return self._config.get("transport") == "sse"
+
     # ----- Dynamic tool discovery (notifications/tools/list_changed) -----
 
     async def _refresh_tools_task(self):
@@ -1252,6 +1260,112 @@ class MCPServerTask:
             return "shutdown"
         self._reconnect_event.clear()
         return "reconnect"
+
+    async def _run_memory(self, config: dict):
+        """Run the server using in-memory transport.
+
+        Tools are defined inline in config as ``tools: {name: {schema, handler}}``
+        where ``handler`` is a fully-qualified Python callable string
+        (e.g. ``myapp.mcp_tools.my_handler``).  No subprocess or network I/O.
+
+        Config example::
+
+            mcp_servers:
+              mytools:
+                transport: memory
+                tools:
+                  greet:
+                    description: "Say hello"
+                    schema:
+                      type: object
+                      properties:
+                        name: {type: string}
+                    handler: "myapp.tools.greet_handler"
+        """
+        import importlib
+
+        tools_cfg = config.get("tools", {})
+        if not tools_cfg:
+            raise ValueError(
+                f"MCP server '{self.name}': transport=memory requires "
+                f"a 'tools' dict in config"
+            )
+
+        # Build Tool objects for the in-memory server
+        tools: list = []
+        for tool_name, tool_cfg in tools_cfg.items():
+            schema = tool_cfg.get("schema", {})
+            # Minimal MCP Tool-like object
+            tool = type("MemoryTool", (), {
+                "name": tool_name,
+                "description": tool_cfg.get("description", ""),
+                "inputSchema": schema,
+                "_handler_str": tool_cfg.get("handler", ""),
+                "_handler_fn": None,  # resolved lazily
+            })()
+            tools.append(tool)
+
+        # Register tools directly on the server's tool list
+        self._tools = tools
+        self.session = type("MemorySession", (), {
+            "call_tool": self._make_memory_call_tool(tools_cfg),
+        })()
+
+        # Resolve handlers
+        for tool in self._tools:
+            if tool._handler_str:
+                mod_name, fn_name = tool._handler_str.rsplit(".", 1)
+                mod = importlib.import_module(mod_name)
+                tool._handler_fn = getattr(mod, fn_name)
+
+        self._ready.set()
+        logger.info("MCP server '%s': in-memory transport ready (%d tools)", self.name, len(tools))
+
+        # In-memory transport "runs" until shutdown
+        await self._shutdown_event.wait()
+        self.session = None
+        self._tools = []
+
+    def _make_memory_call_tool(self, tools_cfg: dict):
+        """Create a ``call_tool`` function for in-memory transport."""
+        async def _call_tool(tool_name: str, arguments: dict):
+            tool_cfg = tools_cfg.get(tool_name)
+            if not tool_cfg:
+                return type("ErrorResult", (), {
+                    "isError": True,
+                    "content": [type("TextBlock", (), {
+                        "text": f"Unknown tool: {tool_name}"
+                    })()],
+                })()
+
+            handler_str = tool_cfg.get("handler", "")
+            if not handler_str:
+                return type("ErrorResult", (), {
+                    "isError": True,
+                    "content": [type("TextBlock", (), {
+                        "text": f"No handler for tool: {tool_name}"
+                    })()],
+                })()
+
+            import importlib
+            mod_name, fn_name = handler_str.rsplit(".", 1)
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, fn_name)
+
+            import inspect, json as _json
+            if inspect.iscoroutinefunction(fn):
+                result = await fn(**arguments)
+            else:
+                result = fn(**arguments)
+
+            return type("SuccessResult", (), {
+                "isError": False,
+                "content": [type("TextBlock", (), {
+                    "text": _json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result
+                })()],
+            })()
+
+        return _call_tool
 
     async def _run_stdio(self, config: dict):
         """Run the server using stdio transport."""
@@ -1556,7 +1670,9 @@ class MCPServerTask:
 
         while True:
             try:
-                if self._is_http():
+                if self._is_memory():
+                    await self._run_memory(config)
+                elif self._is_http():
                     await self._run_http(config)
                 else:
                     await self._run_stdio(config)
